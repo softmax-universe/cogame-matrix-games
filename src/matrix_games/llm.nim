@@ -48,6 +48,8 @@ type
     model*: string
     maxOutputTokens*: int
     temperature*: float
+    sendTemperature*: bool         ## false on the sidecar unless
+                                   ## COWORLD_LLM_TEMPERATURE is set
     attempts*: seq[seq[DecisionAttempt]]
     timeoutSeconds*: int
     minBeatSeconds*: int
@@ -91,6 +93,7 @@ proc newLlmClient*(config: GameConfig): LlmClient =
   result = LlmClient(
     model: config.model,
     temperature: parseFloat(getEnv("COWORLD_LLM_TEMPERATURE", "1")),
+    sendTemperature: true,
     maxOutputTokens: config.maxOutputTokens,
     timeoutSeconds: config.llmTimeoutSeconds,
     minBeatSeconds: config.minBeatSeconds,
@@ -102,7 +105,11 @@ proc newLlmClient*(config: GameConfig): LlmClient =
   if sidecarEndpoint.len > 0:
     result.transport = ltSidecar
     result.sidecarEndpoint = sidecarEndpoint.strip(chars = {'/'}, leading = false)
-    result.model = getEnv("COWORLD_LLM_MODEL", "anthropic/claude-haiku-4.5")
+    result.model = getEnv("COWORLD_LLM_MODEL", "anthropic/claude-haiku-5.5")
+    ## Haiku 5.5 takes no `temperature`, and the hosted sidecar routes with
+    ## `provider.require_parameters: true`, so a body that carries one 404s.
+    ## Send it only when an operator sets COWORLD_LLM_TEMPERATURE on purpose.
+    result.sendTemperature = existsEnv("COWORLD_LLM_TEMPERATURE")
     result.curl = newCurly()
     return
   let bedrockEndpoint = getEnv("AWS_ENDPOINT_URL_BEDROCK_RUNTIME").strip()
@@ -532,6 +539,8 @@ proc requestFor(client: LlmClient, system, user: string, slot: int):
     result.url = client.bedrockUrl()
   elif client.transport == ltSidecar:
     body["model"] = %client.model
+    if not client.sendTemperature:
+      body.delete("temperature")
     headers["anthropic-version"] = AnthropicVersion
     result.url = client.sidecarEndpoint & "/v1/messages"
   else:
@@ -601,7 +610,9 @@ proc runBatch(client: LlmClient, system, user: seq[string], slots: seq[int]): se
     attempt.prompt = %*[{"role": "system", "content": system[index]},
       {"role": "user", "content": user[index]}]
     attempt.request = parseJson(request.body)
-    attempt.decoder = %*{"max_tokens": client.maxOutputTokens, "temperature": client.temperature}
+    attempt.decoder = %*{"max_tokens": client.maxOutputTokens}
+    if attempt.request.hasKey("temperature"):
+      attempt.decoder["temperature"] = attempt.request["temperature"]
     evidence.add(attempt)
     batch.post(request.url, request.headers, request.body, $index)
   let responses = client.curl.makeRequests(batch, client.timeoutSeconds)
